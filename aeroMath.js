@@ -1,9 +1,32 @@
 // Enjin matematik aerodinamik skala kecil (Low Reynolds Number, Re_c < 10^5)
-// Dilengkapi Model BEM Ringkas (Tekanan Statik & Kuasa) dan Enjin Diagnostik
+// Dilengkapi Model BEM Ringkas, Rangkaian Rintangan Haba Cip & Enjin Diagnostik
 
 const RHO_AIR = 1.184;     // kg/m^3 pada ~25°C
 const MU_AIR = 1.849e-5;   // Pa·s kelikatan dinamik udara
 const CP_AIR = 1007;       // J/(kg·K) muatan haba tentu udara
+
+export const HEATSINK_PRESETS = {
+  stock: {
+    label: 'Stock Cooler / Low-Profile',
+    rCond: 0.25,
+    rConvRef: 0.40 // Jumlah R_th ≈ 0.65 °C/W pada Vz = 3.0 m/s
+  },
+  tower: {
+    label: 'Single-Tower Air Cooler',
+    rCond: 0.14,
+    rConvRef: 0.21 // Jumlah R_th ≈ 0.35 °C/W pada Vz = 3.0 m/s
+  },
+  dualtower: {
+    label: 'Dual-Tower / High-End Air',
+    rCond: 0.10,
+    rConvRef: 0.14 // Jumlah R_th ≈ 0.24 °C/W pada Vz = 3.0 m/s
+  },
+  radiator: {
+    label: 'Radiator Cecair (AIO 240/360mm)',
+    rCond: 0.08,
+    rConvRef: 0.10 // Jumlah R_th ≈ 0.18 °C/W pada Vz = 3.0 m/s
+  }
+};
 
 export function getRadii(p) {
   const frameWall = p.frameSize <= 60 ? 2.0 : 2.5;
@@ -19,7 +42,6 @@ export function getChord(u, p, twistDeg) {
   const bulge = p.rootChord * p.midBulge * Math.sin(Math.PI * u);
   let chord = Math.max(4, linear + bulge);
 
-  // Kekangan paksi: pastikan bilah muat dalam frameDepth (tinggal 2.5mm kelegaan)
   const maxAxial = Math.max(6, p.frameDepth - 2.5);
   const sinT = Math.max(0.15, Math.sin((twistDeg * Math.PI) / 180));
   const maxAllowedChord = maxAxial / sinT;
@@ -29,7 +51,7 @@ export function getChord(u, p, twistDeg) {
   return { chord, clamped };
 }
 
-// Lengkungan sapuan (Sweep) dalam mm (positif = arah putaran / forward sweep)
+// Lengkungan sapuan (Sweep) dalam mm
 export function getSweep(u, p) {
   const uPos = Math.max(0, u);
   if (p.sweepMode === 'straight') return 0;
@@ -66,13 +88,8 @@ export function getStationAero(u, p) {
   const { chord, clamped } = getChord(u, p, twistDeg);
   const chordM = chord / 1000;
 
-  // Nombor Reynolds tempatan berasaskan kord
   const Re = (RHO_AIR * W * chordM) / MU_AIR;
-
-  // Solidity tempatan σ = (Z * c) / (2 * π * r)
   const solidity = (p.blades * chord) / (2 * Math.PI * rMm);
-
-  // Risiko stall lebih awal pada Re rendah (sekitar > 10.5° untuk thin airfoil)
   const stallRisk = aoaDeg > 10.5 || aoaDeg < -1.0;
 
   return {
@@ -122,7 +139,7 @@ export function generateThinAirfoil(chord, camberPct, thickPct, teMinMm, nPts = 
   return loop;
 }
 
-// Ringkasan metrik global kipas (BEM Tekanan Statik, Kuasa, Aeroakustik, Haba & Diagnostik)
+// Ringkasan metrik global kipas (BEM, Haba Cip, Aeroakustik & Diagnostik)
 export function getGlobalMetrics(p) {
   const { rHub, rTip, span } = getRadii(p);
   const R = rTip / 1000;
@@ -131,16 +148,13 @@ export function getGlobalMetrics(p) {
   const omega = (2 * Math.PI * p.rpm) / 60;
   const uTip = omega * R;
 
-  // Kadar aliran isipadu anggaran
   const flowM3s = area * p.targetVz;
   const flowCFM = flowM3s * 2118.88;
   const flowM3h = flowM3s * 3600;
   const phi = uTip > 0 ? p.targetVz / uTip : 0;
 
-  // Blade Passing Frequency (Hz)
   const bpfHz = (p.blades * p.rpm) / 60;
 
-  // Semakan stesen Root, Mid, Tip
   const root = getStationAero(0, p);
   const mid = getStationAero(0.5, p);
   const tip = getStationAero(1, p);
@@ -158,14 +172,10 @@ export function getGlobalMetrics(p) {
     const st = getStationAero(u, p);
     const camberFrac = (p.camberRoot + (p.camberTip - p.camberRoot) * u) / 100;
 
-    // Teori aerofoil nipis: α0 ≈ 2 * (f/c) rad
     const aoaRad = (st.aoaDeg * Math.PI) / 180;
     const alphaEff = aoaRad + 2 * camberFrac;
-
-    // Faktor gangguan kaskad (Weinig ringkas) bagi solidity tinggi
     const cascadeFactor = 1 / (1 + 0.65 * st.solidity);
 
-    // Pekali angkatan CL dengan kesan stall lembut pada Re rendah
     let cl = 2 * Math.PI * Math.sin(alphaEff) * cascadeFactor;
     if (st.aoaDeg > 10.5) {
       const over = st.aoaDeg - 10.5;
@@ -173,7 +183,6 @@ export function getGlobalMetrics(p) {
     }
     cl = Math.max(-0.5, Math.min(1.25, cl));
 
-    // Pekali seretan CD (geseran kelikatan Low-Re + seretan sudut serangan)
     const cd0 = 0.025 + 350 / Math.max(2000, st.Re);
     const cdAlpha = 0.012 * Math.pow(Math.max(0, Math.abs(st.aoaDeg) - 3.5), 1.55);
     const cdStall = st.aoaDeg > 10.5 ? 0.04 * (st.aoaDeg - 10.5) : 0;
@@ -194,7 +203,6 @@ export function getGlobalMetrics(p) {
     torquePerBlade += dFtheta * rM;
   }
 
-  // Kesan kebocoran hujung (Tip Clearance) & bonus Barrier Ring
   const tipEff = p.barrierRing
     ? 0.96
     : Math.max(0.62, 1 - 0.08 * (p.tipClearance / 0.5));
@@ -203,20 +211,29 @@ export function getGlobalMetrics(p) {
   const staticPressurePa = area > 0 ? totalThrustN / area : 0;
   const staticPressureMmH2O = staticPressurePa / 9.80665;
 
-  // Kuasa aci & anggaran kuasa elektrik motor BLDC kecil (η_motor ≈ 45%)
   const shaftPowerW = Math.max(0, torquePerBlade * p.blades * omega);
   const powerElecW = shaftPowerW / 0.45;
 
-  // Kalkulator Pemindahan Haba: Q_req = Q_heat / (rho * cp * dT)
+  // --- Kalkulator Pemindahan Haba & Anggaran Suhu Cip ---
   const reqFlowM3s = p.heatLoadW / (RHO_AIR * CP_AIR * Math.max(1, p.deltaTAir));
   const reqFlowCFM = reqFlowM3s * 2118.88;
   const thermalMarginPct = reqFlowM3s > 0 ? ((flowM3s - reqFlowM3s) / reqFlowM3s) * 100 : 0;
 
-  // Ketebalan hab dipadankan dengan had bingkai
+  const hs = HEATSINK_PRESETS[p.heatsinkType] || HEATSINK_PRESETS.stock;
+  const vRef = 3.0;
+  const rConvEff = hs.rConvRef * Math.pow(vRef / Math.max(0.4, p.targetVz), 0.6);
+  const rThEff = hs.rCond + rConvEff;
+  const actualDeltaTAir = flowM3s > 0 ? p.heatLoadW / (RHO_AIR * CP_AIR * flowM3s) : 99;
+  const ambientTemp = p.ambientTemp ?? 28;
+  const chipTempC = ambientTemp + actualDeltaTAir + p.heatLoadW * rThEff;
+
   const hubDepth = Math.min(p.frameDepth - 2.0, Math.max(10, p.frameDepth * 0.78));
 
-  // --- Enjin Diagnostik Kejuruteraan (6 Semakan Fizikal) ---
+  // --- Enjin Diagnostik Kejuruteraan ---
   const diagnostics = [];
+  if (chipTempC > 95) {
+    diagnostics.push({ level: 'error', text: `Suhu cip tinggi (${chipTempC.toFixed(1)}°C > 95°C): Risiko thermal throttling; naikkan aliran atau guna heatsink lebih baik.` });
+  }
   if (phi > 0.45) {
     diagnostics.push({ level: 'error', text: `φ terlalu tinggi (${phi.toFixed(2)}): Aliran mustahil bagi RPM ini; naikkan RPM atau turunkan Vz.` });
   } else if (phi < 0.15) {
@@ -248,12 +265,13 @@ export function getGlobalMetrics(p) {
   }
 
   return {
-    rHub, rTip, span,
+    rHub, rTip, span, areaAnnulus: area,
     diameterMm: rTip * 2,
     hubDepth,
     omega, uTip,
     flowM3s, flowCFM, flowM3h,
     phi,
+    totalThrustN,
     staticPressurePa,
     staticPressureMmH2O,
     shaftPowerW,
@@ -265,6 +283,12 @@ export function getGlobalMetrics(p) {
     tipTwist: tip.twistDeg,
     anyClamped,
     reqFlowM3s, reqFlowCFM, thermalMarginPct,
+    heatsinkLabel: hs.label,
+    rCond: hs.rCond,
+    rConvEff,
+    rThEff,
+    actualDeltaTAir,
+    chipTempC,
     diagnostics
   };
 }
