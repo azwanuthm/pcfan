@@ -1,4 +1,4 @@
-// Konduktor utama: menyambungkan UI kepada semua modul projek (Sistem 2-Workspace + BEM + Diagnostik)
+// Konduktor utama: menyambungkan UI kepada semua modul projek (2-Workspace + BEM + Haba Cip + Laporan CFD)
 import * as THREE from 'three';
 import { STLExporter } from 'three/examples/jsm/exporters/STLExporter.js';
 import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
@@ -9,7 +9,7 @@ import { createViewer } from './viewer3D.js';
 import { rebuildFan3D } from './fanBuilder.js';
 import { rebuildShroud3D, gcd } from './shroudBuilder.js';
 import { drawCharts2D } from './charts2D.js';
-import { buildReportText, initParamExporter } from './paramExporter.js';
+import { buildReportText, downloadHTMLReport, initParamExporter } from './paramExporter.js';
 
 const $ = (id) => document.getElementById(id);
 const viewer = createViewer($('canvasWrap'));
@@ -43,8 +43,10 @@ function readParams() {
     barrierRing: $('chkBarrierRing').checked,
     ringThick: Number($('inpRingThick').value),
     shaftBore: Number($('inpShaftBore').value),
+    heatsinkType: $('selHeatsink').value,
     heatLoadW: Number($('inpHeatLoad').value),
-    deltaTAir: Number($('inpDeltaT').value)
+    deltaTAir: Number($('inpDeltaT').value),
+    ambientTemp: Number($('inpAmbient').value)
   };
 }
 
@@ -81,6 +83,7 @@ function syncLabels(p) {
   $('valRingThick').textContent = `${p.ringThick.toFixed(1)} mm`;
   $('valHeatLoad').textContent = `${p.heatLoadW} W`;
   $('valDeltaT').textContent = `${p.deltaTAir} °C`;
+  $('valAmbient').textContent = `${p.ambientTemp} °C`;
 
   $('wrapAoA').classList.toggle('hidden', !p.autoTwist);
   $('wrapManualTwist').classList.toggle('hidden', p.autoTwist);
@@ -101,7 +104,6 @@ function renderDiagnostics(diags) {
     ? 'rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-[10.5px] leading-snug text-rose-800 space-y-1'
     : 'rounded-xl border border-amber-200 bg-amber-50 p-2.5 text-[10.5px] leading-snug text-amber-800 space-y-1';
 
-  // Papar maksimum 3 amaran paling kritikal supaya UI kekal bersih
   const top = [...diags]
     .sort((a, b) => (a.level === 'error' ? -1 : 1) - (b.level === 'error' ? -1 : 1))
     .slice(0, 3);
@@ -125,7 +127,6 @@ function updateAll() {
   // Kemas kini panel metrik
   $('outDiameter').textContent = `${m.diameterMm.toFixed(1)} mm`;
   $('outFlowCFM').textContent = `${m.flowCFM.toFixed(1)} CFM`;
-  $('outFlowM3h').textContent = `${m.flowM3h.toFixed(1)} m³/h`;
   $('outStaticP').textContent = `${m.staticPressureMmH2O.toFixed(2)} mmH₂O (${m.staticPressurePa.toFixed(0)} Pa)`;
   $('outPowerW').textContent = `${m.powerElecW.toFixed(2)} W`;
 
@@ -146,6 +147,12 @@ function updateAll() {
   marginEl.textContent = `${m.thermalMarginPct >= 0 ? '+' : ''}${m.thermalMarginPct.toFixed(0)}%`;
   marginEl.className = m.thermalMarginPct >= 0 ? 'font-bold text-emerald-400' : 'font-bold text-rose-400';
 
+  const chipEl = $('outChipTemp');
+  chipEl.textContent = `${m.chipTempC.toFixed(1)} °C`;
+  chipEl.className = m.chipTempC < 80
+    ? 'font-bold text-emerald-400'
+    : (m.chipTempC <= 95 ? 'font-bold text-amber-300' : 'font-bold text-rose-400');
+
   // Kemas kini label Workspace 2 (Shroud & Stator)
   $('valStrutCount').textContent = sp.strutCount;
   $('valStrutSweep').textContent = `${sp.strutSweepDeg}°`;
@@ -153,11 +160,9 @@ function updateAll() {
   $('valStrutDepth').textContent = `${sp.strutDepth.toFixed(1)} mm`;
   $('wrapStatorControls').classList.toggle('hidden', sp.frameMode === 'gpu');
 
-  // Semakan Coprime (Z vs S)
   const isNotCoprime = sp.frameMode !== 'gpu' && gcd(p.blades, sp.strutCount) > 1;
   $('coprimeWarn').classList.toggle('hidden', !isNotCoprime);
 
-  // Dimensi Auto-Sync
   $('syncFrame').textContent = `${p.frameSize}×${p.frameDepth}`;
   $('syncBore').textContent = `${(m.diameterMm + 2 * p.tipClearance).toFixed(1)} mm`;
   $('syncGap').textContent = `${p.tipClearance.toFixed(1)} mm`;
@@ -319,7 +324,6 @@ function applyPreset(key) {
   $('inpHeatLoad').value = v.heatLoadW;
   $('inpDeltaT').value = v.deltaTAir;
 
-  // Segerakkan nilai lockedPhi mengikut pratetap baharu
   const m = getGlobalMetrics(readParams());
   lockedPhi = m.phi > 0.05 ? m.phi : 0.28;
 
@@ -371,7 +375,15 @@ $('btnExportShroudSTL').addEventListener('click', () => {
   downloadBlob(new Blob([bin], { type: 'model/stl' }), `${getBaseName('Shroud')}.stl`);
 });
 
-// Modal Rekod Parameter
+// Butang Laporan Kejuruteraan & CFD (.html)
+$('btnDownloadHTMLReport').addEventListener('click', () => {
+  const p = readParams();
+  const sp = readShroudParams();
+  const m = getGlobalMetrics(p);
+  downloadHTMLReport(p, sp, m);
+});
+
+// Modal Rekod Parameter (.txt)
 $('btnSWFSSheet').addEventListener('click', () => {
   $('swfsContent').textContent = buildReportText('Rekod Parameter & Panduan SWFS/SLA');
   $('swfsModal').classList.remove('hidden');
