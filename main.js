@@ -1,4 +1,4 @@
-// Konduktor utama: menyambungkan UI kepada semua modul projek (Sistem 2-Workspace)
+// Konduktor utama: menyambungkan UI kepada semua modul projek (Sistem 2-Workspace + BEM + Diagnostik)
 import * as THREE from 'three';
 import { STLExporter } from 'three/examples/jsm/exporters/STLExporter.js';
 import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
@@ -15,6 +15,7 @@ const $ = (id) => document.getElementById(id);
 const viewer = createViewer($('canvasWrap'));
 
 let activeWorkspace = 'rotor';
+let lockedPhi = 0.30;
 
 function readParams() {
   return {
@@ -87,6 +88,29 @@ function syncLabels(p) {
   $('badgeMode').textContent = p.autoTwist ? 'FREE VORTEX' : 'MANUAL TWIST';
 }
 
+function renderDiagnostics(diags) {
+  const box = $('diagBox');
+  if (!diags || diags.length === 0) {
+    box.className = 'rounded-xl border border-emerald-200 bg-emerald-50 p-2.5 text-[10.5px] leading-snug text-emerald-800 font-semibold';
+    box.innerHTML = '✓ Reka Bentuk Seimbang (Dalam Julat Fizikal)';
+    return;
+  }
+
+  const hasError = diags.some((d) => d.level === 'error');
+  box.className = hasError
+    ? 'rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-[10.5px] leading-snug text-rose-800 space-y-1'
+    : 'rounded-xl border border-amber-200 bg-amber-50 p-2.5 text-[10.5px] leading-snug text-amber-800 space-y-1';
+
+  // Papar maksimum 3 amaran paling kritikal supaya UI kekal bersih
+  const top = [...diags]
+    .sort((a, b) => (a.level === 'error' ? -1 : 1) - (b.level === 'error' ? -1 : 1))
+    .slice(0, 3);
+
+  box.innerHTML = top
+    .map((d) => `<div class="font-semibold">${d.level === 'error' ? '⛔' : '⚠'} ${d.text}</div>`)
+    .join('');
+}
+
 function updateAll() {
   const p = readParams();
   const sp = readShroudParams();
@@ -96,11 +120,21 @@ function updateAll() {
 
   const m = getGlobalMetrics(p);
   $('clampWarn').classList.toggle('hidden', !m.anyClamped);
+  renderDiagnostics(m.diagnostics);
 
   // Kemas kini panel metrik
   $('outDiameter').textContent = `${m.diameterMm.toFixed(1)} mm`;
   $('outFlowCFM').textContent = `${m.flowCFM.toFixed(1)} CFM`;
   $('outFlowM3h').textContent = `${m.flowM3h.toFixed(1)} m³/h`;
+  $('outStaticP').textContent = `${m.staticPressureMmH2O.toFixed(2)} mmH₂O (${m.staticPressurePa.toFixed(0)} Pa)`;
+  $('outPowerW').textContent = `${m.powerElecW.toFixed(2)} W`;
+
+  const phiEl = $('outPhi');
+  phiEl.textContent = m.phi.toFixed(2);
+  phiEl.className = (m.phi >= 0.20 && m.phi <= 0.35)
+    ? 'font-bold text-emerald-400'
+    : (m.phi > 0.45 || m.phi < 0.15 ? 'font-bold text-rose-400' : 'font-bold text-amber-300');
+
   $('outTipSpeed').textContent = `${m.uTip.toFixed(1)} m/s`;
   $('outReMid').textContent = `${Math.round(m.reMid).toLocaleString()}`;
   $('outBPF').textContent = `${m.bpfHz.toFixed(0)} Hz`;
@@ -216,6 +250,30 @@ function switchWorkspace(ws) {
 $('tabRotor').addEventListener('click', () => switchWorkspace('rotor'));
 $('tabShroud').addEventListener('click', () => switchWorkspace('shroud'));
 
+// --- Logik Kunci Nisbah Aliran (Hukum Afiniti Q ∝ N) ---
+$('chkLockPhi').addEventListener('change', () => {
+  if ($('chkLockPhi').checked) {
+    const m = getGlobalMetrics(readParams());
+    lockedPhi = m.phi > 0.05 ? m.phi : 0.28;
+  }
+});
+
+$('inpRPM').addEventListener('input', () => {
+  if ($('chkLockPhi').checked) {
+    const p = readParams();
+    const m = getGlobalMetrics(p);
+    const newVz = Math.min(Number($('inpVz').max), Math.max(Number($('inpVz').min), lockedPhi * m.uTip));
+    $('inpVz').value = newVz.toFixed(1);
+  }
+});
+
+$('inpVz').addEventListener('input', () => {
+  if ($('chkLockPhi').checked) {
+    const m = getGlobalMetrics(readParams());
+    lockedPhi = m.phi;
+  }
+});
+
 // --- Event Listeners ---
 let debounceTimer;
 function scheduleUpdate() {
@@ -260,6 +318,10 @@ function applyPreset(key) {
   $('inpShaftBore').value = v.shaftBore;
   $('inpHeatLoad').value = v.heatLoadW;
   $('inpDeltaT').value = v.deltaTAir;
+
+  // Segerakkan nilai lockedPhi mengikut pratetap baharu
+  const m = getGlobalMetrics(readParams());
+  lockedPhi = m.phi > 0.05 ? m.phi : 0.28;
 
   updateAll();
   viewer.setCameraView('iso', v.frameSize / 2);
