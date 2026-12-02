@@ -332,8 +332,19 @@ function applyPreset(key) {
   const pr = PRESETS[key];
   if (!pr) return;
   const v = pr.values;
+
+  // Kemas kini kad keterangan & sorotan butang aktif
+  $('presetTitle').textContent = pr.title;
+  $('presetCat').textContent = pr.category;
   $('presetNote').textContent = pr.note;
   $('scaleNote').classList.add('hidden');
+
+  document.querySelectorAll('.preset-btn').forEach((btn) => {
+    const active = btn.dataset.preset === key;
+    btn.className = active
+      ? 'preset-btn rounded-lg border border-sky-500 bg-sky-600 px-2 py-1.5 text-[11px] font-bold text-white shadow-sm'
+      : 'preset-btn rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-bold text-slate-700 hover:border-sky-400 hover:bg-sky-50';
+  });
 
   $('selFrameSize').value = v.frameSize;
   prevFrameSize = v.frameSize;
@@ -360,8 +371,12 @@ function applyPreset(key) {
   $('chkBarrierRing').checked = v.barrierRing;
   $('inpRingThick').value = v.ringThick;
   $('inpShaftBore').value = v.shaftBore;
+
+  // Segerakkan penyejuk, beban haba & suhu bilik mengikut kategori pratetap
+  $('selHeatsink').value = v.heatsinkType || 'stock';
   $('inpHeatLoad').value = v.heatLoadW;
   $('inpDeltaT').value = v.deltaTAir;
+  $('inpAmbient').value = v.ambientTemp ?? 28;
 
   // Segerakkan lebar topang mengikut saiz pratetap
   $('inpStrutWidth').value = (Math.round(Math.min(6.0, Math.max(2.0, 3.4 * (v.frameSize / 120))) * 5) / 5).toFixed(1);
