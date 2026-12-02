@@ -1,5 +1,5 @@
 // Enjin matematik aerodinamik skala kecil (Low Reynolds Number, Re_c < 10^5)
-// Dilengkapi Model BEM Ringkas, Rangkaian Rintangan Haba Cip & Enjin Diagnostik
+// Dilengkapi Model BEM Ringkas, Rangkaian Haba Cip, Model Aeroakustik (dBA) & Enjin Diagnostik
 
 const RHO_AIR = 1.184;     // kg/m^3 pada ~25°C
 const MU_AIR = 1.849e-5;   // Pa·s kelikatan dinamik udara
@@ -27,6 +27,17 @@ export const HEATSINK_PRESETS = {
     rConvRef: 0.10 // Jumlah R_th ≈ 0.18 °C/W pada Vz = 3.0 m/s
   }
 };
+
+function gcdLocal(a, b) {
+  let x = Math.abs(Math.round(a));
+  let y = Math.abs(Math.round(b));
+  while (y) {
+    const t = y;
+    y = x % y;
+    x = t;
+  }
+  return x || 1;
+}
 
 export function getRadii(p) {
   const frameWall = p.frameSize <= 60 ? 2.0 : 2.5;
@@ -139,8 +150,8 @@ export function generateThinAirfoil(chord, camberPct, thickPct, teMinMm, nPts = 
   return loop;
 }
 
-// Ringkasan metrik global kipas (BEM, Haba Cip, Aeroakustik & Diagnostik)
-export function getGlobalMetrics(p) {
+// Ringkasan metrik global kipas (BEM, Haba Cip, Aeroakustik dBA & Diagnostik)
+export function getGlobalMetrics(p, sp = null) {
   const { rHub, rTip, span } = getRadii(p);
   const R = rTip / 1000;
   const Rh = rHub / 1000;
@@ -152,7 +163,6 @@ export function getGlobalMetrics(p) {
   const flowCFM = flowM3s * 2118.88;
   const flowM3h = flowM3s * 3600;
   const phi = uTip > 0 ? p.targetVz / uTip : 0;
-
   const bpfHz = (p.blades * p.rpm) / 60;
 
   const root = getStationAero(0, p);
@@ -214,6 +224,44 @@ export function getGlobalMetrics(p) {
   const shaftPowerW = Math.max(0, torquePerBlade * p.blades * omega);
   const powerElecW = shaftPowerW / 0.45;
 
+  // --- Model Aeroakustik Semi-Empirikal (Anggaran SPL dBA @ 1m) ---
+  // Ditambat pada rujukan kipas PC 120mm (Utip=10.74 m/s, A=0.00873 m²) ≈ 27.5 dBA (bilah lurus)
+  const lpBase = 27.5
+    + 50 * Math.log10(Math.max(1.0, uTip) / 10.74)
+    + 10 * Math.log10(Math.max(1e-4, area) / 0.00873);
+
+  const sweepRatio = p.sweepMode === 'straight' ? 0 : p.sweepAmp / Math.max(1, span);
+  let dLSweep = 0;
+  if (p.sweepMode !== 'straight' && p.sweepAmp > 0) {
+    const maxRed = p.sweepMode === 'progressive' ? -3.5 : -3.0;
+    dLSweep = maxRed * Math.min(1, sweepRatio / 0.30);
+    // Sapuan terlalu ekstrem (>35%) mencetuskan aliran silang yang mengurangkan kelebihan akustik
+    if (sweepRatio > 0.35) {
+      dLSweep += Math.min(1.5, 4.0 * (sweepRatio - 0.35));
+    }
+  }
+
+  const dLTip = p.barrierRing
+    ? -1.5
+    : Math.max(0, (p.tipClearance - 0.5) * 1.5);
+
+  let dLStator = 0;
+  const isNotCoprime = Boolean(sp && sp.frameMode !== 'gpu' && gcdLocal(p.blades, sp.strutCount) > 1);
+  if (sp && sp.frameMode !== 'gpu') {
+    if (isNotCoprime) dLStator += 4.0;
+    dLStator -= 1.5 * Math.min(1, (sp.strutSweepDeg || 0) / 30);
+  }
+
+  const maxAoa = Math.max(root.aoaDeg, mid.aoaDeg, tip.aoaDeg);
+  let dLStall = 0;
+  if (maxAoa > 10.5) {
+    dLStall = Math.min(6.0, 2.5 + 0.5 * (maxAoa - 10.5));
+  } else if (mid.aoaDeg < 0) {
+    dLStall = 2.0;
+  }
+
+  const splDba = Math.max(12.0, lpBase + dLSweep + dLTip + dLStator + dLStall);
+
   // --- Kalkulator Pemindahan Haba & Anggaran Suhu Cip ---
   const reqFlowM3s = p.heatLoadW / (RHO_AIR * CP_AIR * Math.max(1, p.deltaTAir));
   const reqFlowCFM = reqFlowM3s * 2118.88;
@@ -242,8 +290,22 @@ export function getGlobalMetrics(p) {
 
   if (mid.aoaDeg < 0) {
     diagnostics.push({ level: 'error', text: `Sudut serangan negatif (α=${mid.aoaDeg.toFixed(1)}°): Bilah hanya membelah udara, tiada angkatan.` });
-  } else if (mid.aoaDeg > 10.5 || root.aoaDeg > 10.5 || tip.aoaDeg > 10.5) {
-    diagnostics.push({ level: 'error', text: 'Risiko Thin-Airfoil Stall (α > 10.5°): Aliran berpisah, tekanan merudum.' });
+  } else if (maxAoa > 10.5) {
+    diagnostics.push({ level: 'error', text: 'Risiko Thin-Airfoil Stall (α > 10.5°): Aliran berpisah, tekanan merudum & hingar melonjak.' });
+  }
+
+  if (mid.solidity > 1.35) {
+    diagnostics.push({ level: 'warn', text: `Solidity terlalu tinggi (${Math.round(mid.solidity * 100)}%): Bilah bertindih berlebihan; meningkatkan sekatan aliran & seretan.` });
+  } else if (mid.solidity < 0.5) {
+    diagnostics.push({ level: 'warn', text: `Solidity rendah (${Math.round(mid.solidity * 100)}%): Tekanan statik lemah untuk heatsink/radiator.` });
+  }
+
+  if (sweepRatio > 0.35) {
+    diagnostics.push({ level: 'warn', text: `Sapuan bilah terlalu agresif (${Math.round(sweepRatio * 100)}% daripada span): Risiko tegasan struktur & sukar dicetak 3D.` });
+  }
+
+  if (isNotCoprime) {
+    diagnostics.push({ level: 'warn', text: `Bilah (Z=${p.blades}) & topang stator (S=${sp.strutCount}) bukan coprime: Hingar tonal meningkat (+4.0 dBA).` });
   }
 
   if (p.autoTwist && anyTwistClamped) {
@@ -251,13 +313,9 @@ export function getGlobalMetrics(p) {
   }
 
   if (uTip > 25) {
-    diagnostics.push({ level: 'warn', text: `Laju hujung sangat tinggi (${uTip.toFixed(1)} m/s): Tahap hingar kipas server.` });
+    diagnostics.push({ level: 'warn', text: `Laju hujung sangat tinggi (${uTip.toFixed(1)} m/s): Tahap hingar kipas server (${splDba.toFixed(1)} dBA).` });
   } else if (uTip > 20) {
-    diagnostics.push({ level: 'warn', text: `Laju hujung tinggi (${uTip.toFixed(1)} m/s): Hingar aerodinamik ketara.` });
-  }
-
-  if (mid.solidity < 0.5) {
-    diagnostics.push({ level: 'warn', text: `Solidity rendah (${Math.round(mid.solidity * 100)}%): Tekanan statik lemah untuk heatsink/radiator.` });
+    diagnostics.push({ level: 'warn', text: `Laju hujung tinggi (${uTip.toFixed(1)} m/s): Hingar aerodinamik ketara (${splDba.toFixed(1)} dBA).` });
   }
 
   if (mid.Re < 10000) {
@@ -277,6 +335,8 @@ export function getGlobalMetrics(p) {
     shaftPowerW,
     powerElecW,
     bpfHz,
+    sweepRatio,
+    lpBase, dLSweep, dLTip, dLStator, dLStall, splDba,
     reMid: mid.Re,
     solidityMid: mid.solidity,
     rootTwist: root.twistDeg,
