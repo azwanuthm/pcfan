@@ -1,4 +1,4 @@
-// Konduktor utama: menyambungkan UI kepada semua modul projek (2-Workspace + BEM + Haba Cip + Laporan CFD)
+// Konduktor utama: 2-Workspace + BEM + Aeroakustik (dBA) + Haba Cip + Auto-Skala Geometri
 import * as THREE from 'three';
 import { STLExporter } from 'three/examples/jsm/exporters/STLExporter.js';
 import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
@@ -16,6 +16,8 @@ const viewer = createViewer($('canvasWrap'));
 
 let activeWorkspace = 'rotor';
 let lockedPhi = 0.30;
+let prevFrameSize = 120;
+let scaleNoteTimer = null;
 
 function readParams() {
   return {
@@ -120,7 +122,7 @@ function updateAll() {
 
   syncLabels(p);
 
-  const m = getGlobalMetrics(p);
+  const m = getGlobalMetrics(p, sp);
   $('clampWarn').classList.toggle('hidden', !m.anyClamped);
   renderDiagnostics(m.diagnostics);
 
@@ -139,6 +141,13 @@ function updateAll() {
   $('outTipSpeed').textContent = `${m.uTip.toFixed(1)} m/s`;
   $('outReMid').textContent = `${Math.round(m.reMid).toLocaleString()}`;
   $('outBPF').textContent = `${m.bpfHz.toFixed(0)} Hz`;
+
+  const noiseEl = $('outNoiseDBA');
+  noiseEl.textContent = `${m.splDba.toFixed(1)} dBA`;
+  noiseEl.className = m.splDba < 25
+    ? 'font-bold text-emerald-400'
+    : (m.splDba <= 35 ? 'font-bold text-amber-300' : 'font-bold text-rose-400');
+
   $('outSolidity').textContent = `${(m.solidityMid * 100).toFixed(0)}%`;
   $('outTwistRange').textContent = `${m.rootTwist.toFixed(0)}° → ${m.tipTwist.toFixed(0)}°`;
   $('outReqFlow').textContent = `${m.reqFlowCFM.toFixed(1)} CFM`;
@@ -185,6 +194,34 @@ function updateAll() {
   const stationU = Number($('selStation').value);
   drawCharts2D(p, stationU, $('canvasAirfoil'), $('canvasTriangle'), $('stationBadge'));
 }
+
+// --- Auto-Skala Geometri Apabila Saiz Bingkai Ditukar Secara Manual ---
+$('selFrameSize').addEventListener('change', () => {
+  const newSize = Number($('selFrameSize').value);
+  if (newSize === prevFrameSize) return;
+
+  const k = newSize / prevFrameSize;
+  const clamp = (val, min, max) => Math.min(max, Math.max(min, val));
+
+  // Skalakan geometri bilah & topang sahaja (RPM, Vz, Bilah & Beban Haba dikekalkan untuk pengajaran fizik)
+  const newChord = Math.round(clamp(Number($('inpRootChord').value) * k, 8, 45));
+  const newSweep = Math.round(clamp(Number($('inpSweepAmp').value) * k, 0, 22));
+  const newStrutW = (Math.round(clamp(Number($('inpStrutWidth').value) * k, 2.0, 6.0) * 5) / 5).toFixed(1);
+
+  $('inpRootChord').value = newChord;
+  $('inpSweepAmp').value = newSweep;
+  $('inpStrutWidth').value = newStrutW;
+  prevFrameSize = newSize;
+
+  // Papar notifikasi ringkas kepada pelajar
+  const note = $('scaleNote');
+  note.textContent = `ℹ Kord (${newChord}mm), sapuan (${newSweep}mm) & topang diskalakan automatik mengikut bingkai ${newSize}mm.`;
+  note.classList.remove('hidden');
+  clearTimeout(scaleNoteTimer);
+  scaleNoteTimer = setTimeout(() => note.classList.add('hidden'), 5500);
+
+  viewer.setCameraView('iso', newSize / 2);
+});
 
 // --- Muat Turun Fail & Enjin CAD (.STEP) ---
 function downloadBlob(blob, filename) {
@@ -258,7 +295,7 @@ $('tabShroud').addEventListener('click', () => switchWorkspace('shroud'));
 // --- Logik Kunci Nisbah Aliran (Hukum Afiniti Q ∝ N) ---
 $('chkLockPhi').addEventListener('change', () => {
   if ($('chkLockPhi').checked) {
-    const m = getGlobalMetrics(readParams());
+    const m = getGlobalMetrics(readParams(), readShroudParams());
     lockedPhi = m.phi > 0.05 ? m.phi : 0.28;
   }
 });
@@ -266,7 +303,7 @@ $('chkLockPhi').addEventListener('change', () => {
 $('inpRPM').addEventListener('input', () => {
   if ($('chkLockPhi').checked) {
     const p = readParams();
-    const m = getGlobalMetrics(p);
+    const m = getGlobalMetrics(p, readShroudParams());
     const newVz = Math.min(Number($('inpVz').max), Math.max(Number($('inpVz').min), lockedPhi * m.uTip));
     $('inpVz').value = newVz.toFixed(1);
   }
@@ -274,7 +311,7 @@ $('inpRPM').addEventListener('input', () => {
 
 $('inpVz').addEventListener('input', () => {
   if ($('chkLockPhi').checked) {
-    const m = getGlobalMetrics(readParams());
+    const m = getGlobalMetrics(readParams(), readShroudParams());
     lockedPhi = m.phi;
   }
 });
@@ -296,8 +333,10 @@ function applyPreset(key) {
   if (!pr) return;
   const v = pr.values;
   $('presetNote').textContent = pr.note;
+  $('scaleNote').classList.add('hidden');
 
   $('selFrameSize').value = v.frameSize;
+  prevFrameSize = v.frameSize;
   $('selFrameDepth').value = v.frameDepth;
   $('inpTipClearance').value = v.tipClearance;
   $('inpHubRatio').value = v.hubRatio;
@@ -324,7 +363,10 @@ function applyPreset(key) {
   $('inpHeatLoad').value = v.heatLoadW;
   $('inpDeltaT').value = v.deltaTAir;
 
-  const m = getGlobalMetrics(readParams());
+  // Segerakkan lebar topang mengikut saiz pratetap
+  $('inpStrutWidth').value = (Math.round(Math.min(6.0, Math.max(2.0, 3.4 * (v.frameSize / 120))) * 5) / 5).toFixed(1);
+
+  const m = getGlobalMetrics(readParams(), readShroudParams());
   lockedPhi = m.phi > 0.05 ? m.phi : 0.28;
 
   updateAll();
@@ -379,7 +421,7 @@ $('btnExportShroudSTL').addEventListener('click', () => {
 $('btnDownloadHTMLReport').addEventListener('click', () => {
   const p = readParams();
   const sp = readShroudParams();
-  const m = getGlobalMetrics(p);
+  const m = getGlobalMetrics(p, sp);
   downloadHTMLReport(p, sp, m);
 });
 
